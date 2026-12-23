@@ -10,7 +10,6 @@ enabled) Anthropic client — safe to import from anywhere.
 """
 import os
 
-import anthropic
 from dotenv import load_dotenv
 
 # Local OCR (Tesseract) — recovers text/numbers baked into pictures (a scanned
@@ -39,10 +38,8 @@ load_dotenv()
 
 GROQ_API_KEY        = os.environ.get("GROQ_API_KEY", "")
 OPENROUTER_API_KEY  = os.environ.get("OPENROUTER_API_KEY", "")
-HF_TOKEN            = os.environ.get("HF_TOKEN", "")
-HF_TOKEN_BACKUP     = os.environ.get("HF_TOKEN_BACKUP", "")
-# Free tier at aistudio.google.com — genuinely $0, resets DAILY (not monthly
-# like Cohere), no card required. One tradeoff to know: Google's terms let
+# Free tier at aistudio.google.com — genuinely $0, resets daily, no card
+# required. One tradeoff to know: Google's terms let
 # them use free-tier prompt data to improve their products, unlike their
 # paid tier. Fine for this app's normal document Q&A; worth keeping in mind
 # since documents processed here can contain real names.
@@ -68,58 +65,57 @@ LOCAL_LLM_TIMEOUT = int(os.environ.get("LOCAL_LLM_TIMEOUT", "300"))
 ENABLE_PAID_PROVIDERS = os.environ.get("ENABLE_PAID_PROVIDERS", "").strip().lower() in ("1", "true", "yes")
 
 CLAUDE_MODEL = "claude-opus-5"
-anthropic_client = (
-    anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-    if ANTHROPIC_API_KEY and ENABLE_PAID_PROVIDERS else None
-)
+# Imported only when actually used: the SDK alone costs ~60MB of RAM, which
+# matters on a 512MB free host where paid providers are off anyway.
+anthropic_client = None
+if ANTHROPIC_API_KEY and ENABLE_PAID_PROVIDERS:
+    import anthropic
+    anthropic_client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
 
 # Ordered fallback chain: (provider name, OpenAI-compatible base URL, api key,
-# model id). Every entry here is a free-tier option — no billing required.
-# Every model id below was verified live against the provider (2026-09) —
-# both providers' catalogs and free-tier terms have shifted enough since
-# older docs/training data that a guessed model id is likely to 404.
-#   - Groq free developer tier, tried first: qwen3.8-27b answers directly at
-#     low token budgets; the gpt-oss models are reasoning models that spend
-#     some of max_tokens on hidden reasoning before visible output, so they
-#     come after (fine for this app's normal max_tokens of 300-1200, just
-#     less predictable at very small budgets).
-#   - OpenRouter ":free" models next. NOTE: OpenRouter caps free-model usage
-#     to a small daily quota unless the account has at least ~$10 balance
-#     added (one-time, not spent) — see "free-models-per-day" in their 429
-#     body. Requests are still $0 either way, just rate-limited harder
-#     without that balance.
-#   - HF's router as a last resort.
+# model id). Every entry is a free-tier option, no billing required. Entries
+# whose key isn't set are skipped.
+#
+# Free-tier catalogs change often: every model id below was checked live
+# against its provider in December 2026 (models that had started returning
+# 404, or 402 "payment required", were removed). Re-check when one starts
+# failing: GET /models on each provider lists what's currently available.
+#
+# Capacity notes (free tiers, Dec 2026):
+#   - Groq: 100 requests/DAY per model, 8K tokens/min. Three models, so ~300
+#     calls/day in total. gpt-oss models are fastest (<1s) and go first.
+#   - Gemini (Google AI Studio): separate daily quota; flash-lite answers in
+#     ~3s. Note Google may use free-tier prompts to improve its products.
+#   - OpenRouter ":free" models: all share ~50 requests/day per account
+#     unless it has a one-time $10 balance, and are often rate-limited
+#     upstream at busy times.
+#   - gemini-3.6-flash works but often takes 30s+, so it's near the end.
+GROQ_URL = "https://api.groq.com/openai/v1"
+OPENROUTER_URL = "https://openrouter.ai/api/v1"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 LLM_PROVIDERS = [
-    ("Groq",                 "https://api.groq.com/openai/v1",   GROQ_API_KEY,       "qwen/qwen3.8-27b"),
-    ("Groq-gptoss-120b",      "https://api.groq.com/openai/v1",   GROQ_API_KEY,       "openai/gpt-oss-120b"),
-    ("Groq-gptoss-20b",       "https://api.groq.com/openai/v1",   GROQ_API_KEY,       "openai/gpt-oss-20b"),
-    ("Groq-compound-mini",    "https://api.groq.com/openai/v1",   GROQ_API_KEY,       "groq/compound-mini"),
-    # z-ai/glm-5.2:free was dropped — OpenRouter now returns 404 for it
-    # ("no longer available for free"), so it was a dead fallback slot.
-    ("OpenRouter-Gemma",      "https://openrouter.ai/api/v1",     OPENROUTER_API_KEY, "google/gemma-4-31b-it:free"),
-    ("OpenRouter-Nemotron",   "https://openrouter.ai/api/v1",     OPENROUTER_API_KEY, "nvidia/nemotron-3-super-120b-a12b:free"),
-    ("OpenRouter-NemotronUltra", "https://openrouter.ai/api/v1",  OPENROUTER_API_KEY, "nvidia/nemotron-3-ultra-550b-a55b:free"),
-    ("OpenRouter-NexN2.5Pro", "https://openrouter.ai/api/v1",     OPENROUTER_API_KEY, "nex-agi/nex-n2.5-pro:free"),
-    # Google AI Studio's free tier exposes an OpenAI-compatible endpoint, so
-    # it slots into this same fallback chain with no separate code path.
-    # Placed after OpenRouter's free models (which share one small daily
-    # quota across all four listed above) as one more independent option —
-    # a daily-reset free tier, unlike Cohere's monthly one that keeps
-    # getting exhausted.
-    ("Gemini-Flash",          "https://generativelanguage.googleapis.com/v1beta/openai", GEMINI_API_KEY, "gemini-3.6-flash"),
-    ("HF-router",             "https://router.huggingface.co/v1", HF_TOKEN,           "Qwen/Qwen2.5-72B-Instruct"),
-    ("HF-router-backup",      "https://router.huggingface.co/v1", HF_TOKEN_BACKUP,    "Qwen/Qwen2.5-72B-Instruct"),
-    # Last resort, and the only entry with NO usage limit: a model running on
-    # THIS machine through Ollama's OpenAI-compatible endpoint. Every cloud
-    # provider above has a free-tier cap (per-minute and/or per-day); once
-    # they are all exhausted or unreachable, questions still get answered
-    # here instead of failing. Slower and somewhat less capable than the big
-    # hosted models, which is why it sits at the very end of the chain.
-    # Ollama ignores the api key, but llm_generate() skips any provider with
-    # an empty key, so a placeholder is needed. If Ollama isn't running the
-    # call fails fast (connection refused) and the error is reported as usual.
-    ("Local-Ollama",          OLLAMA_BASE_URL,                    "ollama",           LOCAL_LLM_MODEL),
+    ("Groq-gptoss-120b",        GROQ_URL,       GROQ_API_KEY,       "openai/gpt-oss-120b"),
+    ("Groq-gptoss-20b",         GROQ_URL,       GROQ_API_KEY,       "openai/gpt-oss-20b"),
+    ("Groq-qwen",               GROQ_URL,       GROQ_API_KEY,       "qwen/qwen3.8-27b"),
+    ("Gemini-FlashLite",        GEMINI_URL,     GEMINI_API_KEY,     "gemini-flash-lite-latest"),
+    ("OpenRouter-NemotronSuper", OPENROUTER_URL, OPENROUTER_API_KEY, "nvidia/nemotron-3.5-super-vl:free"),
+    ("OpenRouter-Gemma",        OPENROUTER_URL, OPENROUTER_API_KEY, "google/gemma-4-31b-it:free"),
+    ("OpenRouter-GLM",          OPENROUTER_URL, OPENROUTER_API_KEY, "z-ai/glm-5.3:free"),
+    ("Gemini-Flash",            GEMINI_URL,     GEMINI_API_KEY,     "gemini-3.6-flash"),
 ]
+# Models that "think" before answering: their hidden reasoning counts against
+# max_tokens, so a small budget (e.g. a one-word classification) can be used
+# up entirely and come back empty. llm.py gives them extra headroom.
+REASONING_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b",
+                    "nvidia/nemotron-3.5-super-vl:free")
+
+# Optional last resort with NO usage limit: a model running locally through
+# Ollama's OpenAI-compatible endpoint. Only added when configured in .env
+# (LOCAL_LLM_MODEL or OLLAMA_BASE_URL), so hosted deployments don't waste a
+# connection attempt on every call. Ollama ignores the api key, but
+# llm_generate() skips providers with an empty key, so a placeholder is used.
+if os.environ.get("LOCAL_LLM_MODEL") or os.environ.get("OLLAMA_BASE_URL"):
+    LLM_PROVIDERS.append(("Local-Ollama", OLLAMA_BASE_URL, "ollama", LOCAL_LLM_MODEL))
 
 REPLICATE_BLIP_VERSION = "2e1dddc8621f72155f24cf2e0adbde548458d3cab9f00c0139eea840d0ac4746"
 
@@ -134,7 +130,7 @@ MAX_IMAGES_TO_CAPTION = 220
 # than risking an outright failure.
 CAPTION_WORKERS = 10
 
-CACHE_VERSION = "v25-local-embed"  # bumped: embeddings now come from a local
+CACHE_VERSION = "v27-onnx-pymupdf1"  # v27: PyMuPDF 1.x extraction, bge-small via ONNX (384-dim). v25: embeddings now come from a local
 # BGE model instead of Cohere — a completely different vector space at a
 # different dimensionality, so an old Cohere-based cache must not be reused
 # as-is (np.dot against mismatched dims would error or, worse, silently

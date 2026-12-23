@@ -16,6 +16,7 @@ backend/.env
 
 # Generated at runtime from backend/sample/make_sample_pdf.py
 backend/sample/sample_manual.pdf
+backend/sample/sample_index.pkl
 
 # Frontend build artifacts
 frontend/node_modules/

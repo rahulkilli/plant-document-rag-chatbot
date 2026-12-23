@@ -333,7 +333,7 @@ def chat_handler(query, history, chunks, images, embs, bm25, log_chat=True):
             # well does this chunk answer this specific sub-question", which
             # is exactly what's needed here. Re-running a fresh rerank pass
             # over the merged pool afterwards would just repeat that work
-            # (burning more of Cohere's capped free-tier calls for the same
+            # (spending more CPU on a small server for the same
             # answer) and, worse, scoring against the original messy compound
             # question instead would wash out a chunk that's a perfect match
             # for only ONE sub-question — so those already-computed
@@ -488,8 +488,8 @@ def chat_handler(query, history, chunks, images, embs, bm25, log_chat=True):
         if is_table_query:
             scored_chunks = [(c, s) for c, s in scored_chunks if table_topic_matches(c)]
 
-        # Cohere rerank scores are 0-1 relevance probabilities (unlike the old
-        # CrossEncoder's unbounded logits), so these floors are small positive
+        # Rerank scores are sigmoid-squashed to 0-1 relevance probabilities (unlike raw
+        # cross-encoder logits), so these floors are small positive
         # numbers that preserve the old strictness ordering (STAGE2 tightest,
         # STAGE1 most permissive) rather than large negative ones.
         if mode == "STAGE2_QUESTION":
@@ -509,7 +509,7 @@ def chat_handler(query, history, chunks, images, embs, bm25, log_chat=True):
             if lx >= max(2, min(len(key_terms), 2)):
                 return True
             # A chunk with little/no literal keyword overlap used to be
-            # rejected outright even when Cohere's rerank was highly
+            # rejected outright even when the reranker was highly
             # confident it's the right match — the keyword check was an
             # equal gate alongside semantic relevance, not a secondary
             # signal. A high-confidence score (> 0.5) is now trusted on its
@@ -809,24 +809,69 @@ def chat_handler(query, history, chunks, images, embs, bm25, log_chat=True):
                     if v is not None:
                         known_values.add(v)
 
-                def _derive_once(values):
-                    derived = set()
-                    vlist = list(values)
-                    for a in vlist:
-                        for b in vlist:
-                            if a == b:
-                                continue
-                            derived.add(a + b)
-                            derived.add(abs(a - b))
-                            if b != 0:
-                                derived.add(a / b * 100)
-                    return derived
+                # Accepts a number that's a known value, or one or two steps
+                # of (a + b), |a - b| or a / b * 100 away from known values.
+                #
+                # This used to precompute every two-step value up front: the
+                # set of one-step values is O(n^2), so pairing those again
+                # is O(n^4). With a few dozen numbers in the context that was
+                # tens of millions of values (~1.4GB of RAM and seconds of
+                # CPU) on every answer. Now nothing is computed unless an
+                # answer number isn't found directly, and then the second
+                # step is solved backwards (given x and the target, the
+                # needed y is known) with a binary search, not enumerated.
+                import numpy as np
 
-                known_values |= _derive_once(known_values)
-                known_values |= _derive_once(known_values)  # one more level of chaining
+                _derived_cache = {}
+
+                def _one_step_values():
+                    if "k1" not in _derived_cache:
+                        base = np.array(sorted(known_values), dtype="float64")
+                        a, b = base[:, None], base[None, :]
+                        off_diag = ~np.eye(len(base), dtype=bool)
+                        with np.errstate(divide="ignore", invalid="ignore"):
+                            ratio = np.where(b != 0, a / b * 100, np.nan)
+                        level1 = np.concatenate([
+                            (a + b)[off_diag], np.abs(a - b)[off_diag], ratio[off_diag],
+                        ])
+                        level1 = level1[np.isfinite(level1)]
+                        _derived_cache["k1"] = np.unique(np.concatenate([base, level1]))
+                    return _derived_cache["k1"]
 
                 def _matches_known_value(n_val):
-                    return any(abs(v - n_val) < max(0.5, abs(n_val) * 0.01) for v in known_values)
+                    if not known_values:
+                        return False
+                    tol = max(0.5, abs(n_val) * 0.01)
+                    k1 = _one_step_values()
+                    last = len(k1) - 1
+                    i = np.searchsorted(k1, n_val)
+                    if any(abs(k1[j] - n_val) < tol for j in (max(i - 1, 0), min(i, last))):
+                        return True
+                    # Two steps: n_val = op(x, y) with x, y both in k1. For
+                    # each x, solve op(x, y) = n_val for the ideal y, take
+                    # the nearest real values on either side of it, and
+                    # check the actual result against the same tolerance.
+                    x = k1
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        checks = [
+                            (n_val - x, lambda a, b: a + b),
+                            (x - n_val, lambda a, b: np.abs(a - b)),
+                            (x + n_val, lambda a, b: np.abs(a - b)),
+                            (x * 100 / n_val if n_val else None,
+                             lambda a, b: np.where(b != 0, a / b * 100, np.nan)),
+                            (n_val * x / 100,
+                             lambda a, b: np.where(a != 0, b / a * 100, np.nan)),
+                        ]
+                        for ideal_y, op in checks:
+                            if ideal_y is None:
+                                continue
+                            idx = np.searchsorted(k1, ideal_y)
+                            for y in (k1[np.clip(idx - 1, 0, last)], k1[np.clip(idx, 0, last)]):
+                                result = op(x, y)
+                                hit = (np.abs(result - n_val) < tol) & (x != y)
+                                if np.any(hit & np.isfinite(result)):
+                                    return True
+                    return False
 
                 answer_numbers = re.findall(r"\d+(?:[.,]\d+)*", ans)
                 missing_numbers = []

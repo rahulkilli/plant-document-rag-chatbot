@@ -26,10 +26,11 @@ apart so each concern is readable on its own:
     chat.py           — chat_handler(), the Q&A pipeline itself
 
 Captioning and answer generation run against cloud APIs (Replicate /
-OpenRouter / Groq / Hugging Face / Gemini / Anthropic). Embeddings and
-reranking (document search) run LOCALLY via sentence-transformers — no
+OpenRouter / Groq / Gemini / optional Anthropic). Embeddings and
+reranking (document search) run LOCALLY via fastembed (ONNX) — no
 external API, no rate limit, no monthly cap — see search.embed_texts() /
-search.rerank_documents().
+search.rerank_documents(). They run on ONNX Runtime (fastembed), so the
+whole server fits in ~512MB of RAM.
 
 DEMO_MODE=true (set in the Dockerfile) adds what a public free-tier
 deployment needs: a preloaded sample document, cached answers, per-visitor
@@ -37,6 +38,8 @@ rate limits and upload caps. See the DEMO MODE section below.
 """
 
 import base64
+import ctypes
+import gc
 import json
 import os
 import pickle
@@ -64,7 +67,8 @@ from chat import chat_handler
 from config import CACHE_VERSION, _NoopProgress
 from faq import generate_pdf_faq_questions, keep_answerable_questions
 from pdf_extraction import extract_pdf_comprehensive
-from search import embed_texts
+from sample.sample_index import load_or_build as load_sample_index
+from search import embed_texts, warm_up_models
 
 # Log lines include user questions and PDF text; on a Windows console
 # (cp1252) one unusual character would raise UnicodeEncodeError mid-request.
@@ -98,11 +102,10 @@ def _env_flag(name: str, default: bool = False) -> bool:
 #   - after a visitor uploads their own PDF, the sample is restored once the
 #     app has been idle for a while, so the next visitor sees it again.
 DEMO_MODE = _env_flag("DEMO_MODE")
-SAMPLE_PDF = os.path.join(BACKEND_DIR, "sample", "sample_manual.pdf")
 SAMPLE_ANSWERS = os.path.join(BACKEND_DIR, "sample", "sample_answers.json")
 SAMPLE_NAME = "Pump Station O&M Manual (sample)"
 SAMPLE_RESTORE_IDLE_S = int(os.environ.get("SAMPLE_RESTORE_IDLE_MIN", 20)) * 60
-MAX_PAGES = int(os.environ.get("MAX_PAGES", 60 if DEMO_MODE else 0))  # 0 = unlimited
+MAX_PAGES = int(os.environ.get("MAX_PAGES", 30 if DEMO_MODE else 0))  # 0 = unlimited
 CHAT_PER_MIN = int(os.environ.get("CHAT_RATE_PER_MIN", 12))
 CHAT_PER_DAY = int(os.environ.get("CHAT_RATE_PER_DAY", 150))
 UPLOADS_PER_DAY = int(os.environ.get("UPLOAD_RATE_PER_DAY", 3))
@@ -269,6 +272,17 @@ def _try_load_cache():
         return False
 
 
+def _release_memory():
+    """Returns freed memory to the OS after a big job (PDF extraction).
+    glibc otherwise keeps it reserved, and on a 512MB host that reserved
+    memory counts against the limit."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass  # not Linux/glibc (e.g. Windows dev machine)
+
+
 def _activate_engine(eng: Dict):
     with _ENGINE_LOCK:
         ENGINE.update(eng)
@@ -280,13 +294,13 @@ def _load_sample_engine():
     startup needs no LLM calls at all."""
     try:
         ENGINE["status"] = "⏳ Loading sample document..."
-        if not os.path.exists(SAMPLE_PDF):
-            # The PDF isn't committed to git (binary files complicate
-            # deploys); it's generated from source on first run.
-            from sample.make_sample_pdf import main as make_sample_pdf
-            make_sample_pdf()
         t0 = time.time()
-        chunks, images, embs, bm25 = _build_index(SAMPLE_PDF)
+        # Loads the index prebuilt by the Docker build; otherwise generates
+        # the sample PDF (not committed to git) and indexes it.
+        chunks, images, embs, bm25 = load_sample_index()
+        # Load the models now, so the first visitor's question doesn't
+        # wait for them.
+        warm_up_models()
         answers = {}
         if os.path.exists(SAMPLE_ANSWERS):
             with open(SAMPLE_ANSWERS, encoding="utf-8") as f:
@@ -303,6 +317,7 @@ def _load_sample_engine():
             "faq": faq, "doc_id": "sample", "filename": SAMPLE_NAME,
         })
         _activate_engine(SAMPLE_ENGINE)
+        _release_memory()
         print(f"[SAMPLE] Loaded sample document: {len(chunks)} chunks, "
               f"{len(answers)} precomputed answers, {time.time() - t0:.0f}s")
     except Exception:
@@ -333,7 +348,7 @@ _HITS_LOCK = threading.Lock()
 
 
 def _client_ip(request: Request) -> str:
-    # Hosting proxies (Hugging Face Spaces, nginx) put the real client first.
+    # Hosting proxies (Render, nginx) put the real client first.
     fwd = request.headers.get("x-forwarded-for", "")
     if fwd:
         return fwd.split(",")[0].strip()
@@ -376,7 +391,7 @@ app.add_middleware(
 
 # Large technical manuals can run to tens of thousands of pages; default to a
 # generous 4 GB cap, overridable via MAX_UPLOAD_MB for deployments that need more.
-MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", 20 if DEMO_MODE else 4096))
+MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", 10 if DEMO_MODE else 4096))
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 
 
@@ -590,6 +605,7 @@ def process_pdf(request: Request, file: UploadFile = File(...)):
                 os.remove(tmp.name)
             except Exception:
                 pass
+            _release_memory()
 
     threading.Thread(target=_worker, daemon=True).start()
 

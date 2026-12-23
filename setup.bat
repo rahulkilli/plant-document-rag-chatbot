@@ -47,8 +47,7 @@ if not exist "%ROOT%backend\.env" (
     echo  ^(each person needs their own free account, do not reuse someone else's^):
     echo    Groq          https://console.groq.com/keys
     echo    Gemini        https://aistudio.google.com/apikey  ^(optional^)
-    echo    OpenRouter    https://openrouter.ai/keys
-    echo    Hugging Face  https://huggingface.co/settings/tokens
+    echo    OpenRouter    https://openrouter.ai/keys  ^(optional^)
     echo.
     echo Notepad will now open backend\.env - paste your keys in, save, and close it.
     echo.

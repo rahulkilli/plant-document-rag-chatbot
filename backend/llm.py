@@ -5,13 +5,14 @@ plus the query-understanding helpers that run before search.
 
 Split out of app.py.
 """
+import re
 import threading
 import time
 
 import requests
 
 from config import (
-    LLM_PROVIDERS, CLAUDE_MODEL, LOCAL_LLM_TIMEOUT, anthropic_client,
+    LLM_PROVIDERS, CLAUDE_MODEL, LOCAL_LLM_TIMEOUT, REASONING_MODELS, anthropic_client,
 )
 
 # Provider cooldowns. Free tiers enforce per-minute limits; once a provider
@@ -22,14 +23,23 @@ from config import (
 _COOLDOWN_UNTIL = {}
 _COOLDOWN_LOCK = threading.Lock()
 DEFAULT_COOLDOWN_S = 60.0
-MAX_COOLDOWN_S = 600.0
+MAX_COOLDOWN_S = 3600.0        # a daily quota can be hours from resetting
+GONE_COOLDOWN_S = 6 * 3600.0   # model removed / no longer free
+CLOUD_TIMEOUT_S = 30           # a free model slower than this is overloaded
 
 
 def _cooldown_seconds(exc) -> float:
-    """Returns how long to bench a provider after `exc`, or 0 if the error
-    isn't a rate limit (a one-off error shouldn't bench a provider)."""
+    """Returns how long to bench a provider after `exc`, or 0 for errors
+    that don't say anything about the provider's next request."""
+    if isinstance(exc, requests.exceptions.Timeout):
+        return DEFAULT_COOLDOWN_S
     resp = getattr(exc, "response", None)
-    if resp is None or getattr(resp, "status_code", None) != 429:
+    status = getattr(resp, "status_code", None)
+    if status in (401, 402, 403, 404):
+        return GONE_COOLDOWN_S    # bad key, now paid, or model removed
+    if status is not None and status >= 500:
+        return DEFAULT_COOLDOWN_S
+    if status != 429:
         return 0.0
     retry_after = resp.headers.get("Retry-After") if resp.headers else None
     try:
@@ -49,16 +59,24 @@ def _is_benched(name: str) -> bool:
 
 
 def _chat_completions_call(base_url, api_key, model, messages, max_tokens, temperature, timeout=60):
+    body = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "top_p": 0.9,
+    }
+    if model in REASONING_MODELS:
+        # Hidden reasoning tokens count against max_tokens. Without extra
+        # headroom a short call (a one-word classification, a rewritten
+        # query) can spend its whole budget thinking and return nothing.
+        body["max_tokens"] = max_tokens + 1024
+        if model.startswith("openai/gpt-oss"):
+            body["reasoning_effort"] = "low"
     resp = requests.post(
         f"{base_url}/chat/completions",
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json={
-            "model": model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "top_p": 0.9,
-        },
+        json=body,
         timeout=timeout,
     )
     resp.raise_for_status()
@@ -121,8 +139,8 @@ def llm_generate(messages, max_tokens=700, temperature=0.0, prefer=None):
 
     By default (ENABLE_PAID_PROVIDERS unset/false) Claude is skipped entirely
     — anthropic_client is None — and this runs purely on the free-tier chain
-    in LLM_PROVIDERS (Groq free tier -> OpenRouter ':free' models -> HF
-    router). Set ENABLE_PAID_PROVIDERS=true in .env to try Claude first.
+    in LLM_PROVIDERS (Groq -> Gemini -> OpenRouter ':free' models).
+    Set ENABLE_PAID_PROVIDERS=true in .env to try Claude first.
     Providers with no API key configured are skipped.
 
     `prefer`: optional provider name (matching the first field of a
@@ -162,7 +180,7 @@ def llm_generate(messages, max_tokens=700, temperature=0.0, prefer=None):
         try:
             # The local model is much slower than a hosted API, so it gets a
             # far longer timeout than the 60s default.
-            timeout = LOCAL_LLM_TIMEOUT if name.startswith("Local") else 60
+            timeout = LOCAL_LLM_TIMEOUT if name.startswith("Local") else CLOUD_TIMEOUT_S
             return _chat_completions_call(base_url, api_key, model, messages, max_tokens, temperature, timeout=timeout)
         except Exception as e:
             print(f"[LLM] {name} ({model}) failed: {e}")
@@ -229,6 +247,26 @@ def resolve_followup_query(raw_query: str, history):
         return raw_query
 
 
+_REWRITE_TRIGGERS = re.compile(
+    r"\b(and|also|plus|or|vs|versus|compare|difference|between"
+    r"|wrote|written|author|authored|publish\w*|prepared|version|revision|revised"
+    r"|copyright|updated|change ?log|history"
+    r"|\w+(ian|ese|ish|ean)|country|nationality|citizen|foreign\w*)\b",
+    re.I,
+)
+
+
+def _is_simple_question(q: str) -> bool:
+    """True for a short, single question that the rewrite can't improve."""
+    words = q.split()
+    return (
+        len(words) <= 12
+        and q.count("?") <= 1
+        and q.count(",") == 0
+        and not _REWRITE_TRIGGERS.search(q)
+    )
+
+
 def rewrite_query_for_search(raw_query: str):
     """Normalize a possibly informal / typo-laden / compound question into
     1-4 clean, focused search queries — one per distinct thing being asked.
@@ -263,7 +301,14 @@ def rewrite_query_for_search(raw_query: str):
     Falls back to the original raw query untouched on any failure (timeout,
     all providers down, empty response) — this must never block the chat
     from answering, it's a retrieval-quality booster, not a requirement.
+
+    Short, single, ordinary questions skip the rewrite entirely: there's
+    nothing to split or recategorize, and on free tiers with ~100 requests/
+    day per model, one saved call per question is a meaningful share of the
+    daily capacity.
     """
+    if _is_simple_question(raw_query):
+        return [raw_query]
     try:
         prompt = (
             "Rewrite the user's question below into 1 to 3 clean, well-formed search "

@@ -5,19 +5,22 @@ python-multipart>=0.0.9
 numpy>=1.26
 Pillow>=10,<12
 
-PyMuPDF>=1.24
+# Pinned below 2.0: PyMuPDF 2.x requires pymupdf-layout, which runs ONNX
+# layout models during table detection and adds ~230MB of peak RAM. 1.x's
+# rule-based detection handles this app's PDFs and fits a 512MB host.
+PyMuPDF>=1.26,<2
 pdfplumber>=0.11
 
 rank-bm25>=0.2
 requests>=2.31
 python-dotenv>=1.0
-# Only used when ENABLE_PAID_PROVIDERS=true; imported unconditionally.
+# Only imported when ENABLE_PAID_PROVIDERS=true.
 anthropic>=0.40
 
-# Local embedding + reranking for document search. Runs on this machine: no
-# API key, no rate limit. The first run downloads the two models (~500MB
-# combined) from Hugging Face; they're cached locally after that.
-sentence-transformers>=6.0
+# Local embedding + reranking for document search, on ONNX Runtime (no
+# PyTorch). Runs on this machine: no API key, no rate limit. The first run
+# downloads the two models (~150MB combined); they're cached after that.
+fastembed>=0.10,<1
 
 # OCR: recovers text/numbers baked into image-based tables/charts. Requires
 # the Tesseract-OCR engine itself to be installed separately (not via pip):

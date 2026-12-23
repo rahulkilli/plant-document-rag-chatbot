@@ -1,4 +1,4 @@
-# Deploying to a Linux VM (alternative to Docker / Hugging Face Spaces)
+# Deploying to a Linux VM (alternative to Docker / Render)
 
 Written for Ubuntu/Debian. On RHEL/Rocky/Alma, swap `apt` for `dnf`/`yum` and
 the package name `tesseract-ocr` becomes `tesseract`.

@@ -6,9 +6,9 @@ questions in plain English. Answers come only from the document, with the
 supporting table shown alongside. If the answer isn't in the document, the
 bot says so instead of guessing.
 
-**[▶ Try the live demo](https://huggingface.co/spaces/rahulhfmk/plant-document-assistant)**
-(preloaded with a sample pump-station manual; the first visit after a quiet
-period takes about a minute while the server wakes up)
+**[▶ Try the live demo](https://plant-document-assistant.onrender.com)**
+(preloaded with a sample pump-station manual; it runs on a free server that
+sleeps when idle, so the first visit can take about a minute to wake it)
 
 ![CI](https://github.com/rahulkilli/plant-document-rag-chatbot/actions/workflows/ci.yml/badge.svg)
 
@@ -30,10 +30,11 @@ period takes about a minute while the server wakes up)
 - **Reads more than text.** Tables are extracted as structured data, text
   baked into images is recovered with Tesseract OCR, and diagrams are
   captioned by a vision model so they become searchable.
-- **Runs on free tiers.** Search runs locally with no API. Answer generation
-  uses a fallback chain of free LLM providers (Groq → OpenRouter → Gemini →
-  Hugging Face → local Ollama). A provider that returns HTTP 429 is benched
-  until its cooldown expires, and the next one takes over.
+- **Runs on free tiers, in 512 MB of RAM.** Search models run locally on
+  ONNX Runtime (no PyTorch, no API). Answers come from a fallback chain of
+  free LLM providers (Groq → Gemini → OpenRouter, optional local Ollama). A
+  provider that is rate-limited, overloaded or retired is benched for a
+  while, and the next one takes over.
 - **Built for a public demo.** Cached answers for suggested questions,
   per-visitor rate limits, upload size and page caps, bounded concurrency,
   HTML sanitization, and automatic return to the sample document when idle.
@@ -66,9 +67,9 @@ flowchart LR
 | Frontend | React 19, TypeScript, Vite, Tailwind CSS |
 | API | FastAPI (Python 3.11) |
 | PDF parsing | PyMuPDF, pdfplumber, Tesseract OCR |
-| Retrieval | sentence-transformers: `BAAI/bge-base-en-v1.5` embeddings, `ms-marco-MiniLM-L-6-v2` cross-encoder, `rank-bm25` |
-| Generation | Groq, OpenRouter, Google Gemini, Hugging Face (free tiers), optional local Ollama |
-| Deployment | Docker on Hugging Face Spaces, deployed by GitHub Actions |
+| Retrieval | fastembed (ONNX Runtime): `BAAI/bge-small-en-v1.5` embeddings, `ms-marco-MiniLM-L-6-v2` cross-encoder; `rank-bm25` |
+| Generation | Groq, Google Gemini, OpenRouter (free tiers), optional local Ollama |
+| Deployment | Docker on Render (free tier), redeployed on every push; GitHub Actions CI |
 
 ## Run it locally
 
@@ -100,8 +101,8 @@ docker run -p 7860:7860 -e GROQ_API_KEY=your_key plant-doc-assistant
 # open http://localhost:7860
 ```
 
-The first start downloads about 500 MB of search models (they're built into
-the Docker image).
+The first local start downloads about 150 MB of search models (the Docker
+image has them built in).
 
 ## Configuration
 
@@ -109,33 +110,29 @@ All settings are environment variables; see [`backend/.env.example`](backend/.en
 
 | Variable | Purpose |
 |---|---|
-| `GROQ_API_KEY` | **Required.** Primary answer model. |
-| `OPENROUTER_API_KEY` | Recommended. Fallback models, plus captioning diagrams in uploads. |
-| `GEMINI_API_KEY`, `HF_TOKEN` | Optional extra fallbacks. More providers, fewer "busy" moments. |
+| `GROQ_API_KEY` | **Required.** Primary answer models. |
+| `GEMINI_API_KEY` | Recommended. Fallback with its own daily quota. |
+| `OPENROUTER_API_KEY` | Recommended. More fallbacks, plus captioning diagrams in uploads. |
 | `DEMO_MODE` | `true` in the Docker image: sample document, answer cache, rate limits, upload caps. |
 | `LOAD_SAMPLE` | Preload the sample document without the other demo limits. |
-| `MAX_UPLOAD_MB`, `MAX_PAGES` | Upload limits (demo defaults: 20 MB, 60 pages). |
+| `MAX_UPLOAD_MB`, `MAX_PAGES` | Upload limits (demo defaults: 10 MB, 30 pages). |
 | `ENABLE_PAID_PROVIDERS` | Off by default. Enables Anthropic Claude and Replicate, which are billed. |
 
 ## Deploy your own live demo
 
-The demo runs free on [Hugging Face Spaces](https://huggingface.co/spaces)
-(Docker, 2 vCPU, 16 GB RAM). Every push to `main` redeploys it automatically.
+The demo runs free on [Render](https://render.com) (512 MB RAM, no credit
+card), and redeploys on every push to `main`.
 
-1. On Hugging Face, create a new Space: SDK **Docker**, template **Blank**,
-   hardware **CPU basic (free)**. Name it, e.g., `plant-document-assistant`.
-2. In the Space's **Settings → Variables and secrets**, add the secret
-   `GROQ_API_KEY` (plus any optional keys from the table above).
-3. Create a Hugging Face [access token](https://huggingface.co/settings/tokens)
-   with **write** permission.
-4. In this GitHub repo's **Settings → Secrets and variables → Actions**, add:
-   - secret `HF_TOKEN` = that token
-   - variable `HF_SPACE` = `your-hf-username/plant-document-assistant`
-5. Push to `main`, or run the **Deploy to Hugging Face Space** workflow by
-   hand. The first build takes about 10 minutes.
+1. Sign up at render.com with your GitHub account.
+2. Click **New → Blueprint**, choose this repository, and click **Apply**.
+   Render reads [`render.yaml`](render.yaml) and asks for the API keys
+   (`GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`).
+3. Wait for the first build (about 10 minutes). The app is then live at
+   `https://<service-name>.onrender.com`.
 
-A free Space sleeps after 48 hours without visitors. The next visit wakes it
-in about a minute, and the page shows a loading message until it's ready.
+A free service sleeps after 15 minutes without visitors. The next visit
+wakes it in about a minute, and the page shows a loading message until it's
+ready.
 
 To run it on your own Linux server instead, see [`deploy/DEPLOY.md`](deploy/DEPLOY.md)
 (systemd + nginx).
@@ -168,6 +165,7 @@ backend/
 frontend/src/         React app (chat UI, sessions, upload)
 deploy/               nginx + systemd config for self-hosting
 Dockerfile            Single-container build used by the live demo
+render.yaml           Render deployment config
 ```
 
 ## Limitations

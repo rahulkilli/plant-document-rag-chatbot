@@ -2,11 +2,14 @@
 Document search — embedding, reranking, and the hybrid retrieval that
 combines them with keyword (BM25) scoring.
 
-Embeddings and reranking run LOCALLY via sentence-transformers: no external
-API, no API key, no rate limit. The two models are downloaded from Hugging
-Face on first use and cached locally after that.
+Embeddings and reranking run LOCALLY via fastembed (ONNX Runtime): no
+external API, no API key, no rate limit, and no PyTorch. That keeps the
+whole server under ~512MB of RAM, small enough for free hosting tiers. The
+two models are downloaded from Hugging Face on first use and cached after
+that (the Docker image bakes them in).
 """
 import hashlib
+import os
 import re
 import threading
 
@@ -16,27 +19,37 @@ from rank_bm25 import BM25Okapi
 # =============================================================
 # LOCAL EMBEDDING + RERANKING
 #
-# Models were picked by testing, not by reputation: BAAI/bge-reranker-base
+# bge-small-en-v1.5: 384-dim embeddings, ~130MB, a quarter of bge-base's
+# memory for a small drop in retrieval quality; the cross-encoder reranker
+# below recovers most of that by re-scoring the shortlist precisely.
+#
+# Reranker picked by testing, not by reputation: BAAI/bge-reranker-base
 # (generally well-regarded) was tested against a real case (does a chunk
 # mentioning someone's CURRENT job outrank one mentioning a PAST job for
-# "where does X currently work") and got it backwards.
-# cross-encoder/ms-marco-MiniLM-L-6-v2 got it right, so that's the one used.
+# "where does X currently work") and got it backwards. ms-marco-MiniLM-L-6-v2
+# got it right, so that's the one used (Xenova's ONNX export of it).
 # =============================================================
-LOCAL_EMBED_MODEL_NAME = "BAAI/bge-base-en-v1.5"
-LOCAL_RERANK_MODEL_NAME = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+LOCAL_EMBED_MODEL_NAME = "BAAI/bge-small-en-v1.5"
+LOCAL_RERANK_MODEL_NAME = "Xenova/ms-marco-MiniLM-L-6-v2"
+EMBED_DIM = 384
+# Where fastembed stores downloaded models. The Docker image sets this so
+# the models baked in at build time are found at runtime.
+MODEL_CACHE_DIR = os.environ.get("FASTEMBED_CACHE_PATH") or None
+# Memory over speed: one inference thread (free hosts give a fraction of a
+# CPU anyway) and no pre-allocated ONNX memory arena. Together these keep
+# the two models' footprint small enough for a 512MB host.
+_ONNX_OPTS = dict(
+    cache_dir=MODEL_CACHE_DIR,
+    threads=int(os.environ.get("ONNX_THREADS", 1)),
+    enable_cpu_mem_arena=False,
+)
 
 # Loaded lazily (on first actual search, not at server startup) and cached
-# in these globals for the life of the process — loading takes ~1-2 minutes
-# the very first time a model is needed (downloads + loads into memory),
-# then is instant on every call after.
+# in these globals for the life of the process.
 _local_embed_model = None
 _local_rerank_model = None
-# Guards the lazy-load above. Without this, concurrent callers (e.g. several
-# FAQ-answerability checks running at once via a ThreadPoolExecutor) can all
-# see `_local_embed_model is None` at the same time and each load their own
-# copy of the model — measured as 8 separate "[LOCAL] Loading..." loads for
-# 8 concurrent threads instead of 1, wasting real time and RAM. The lock
-# makes every caller after the first just wait for that one load instead.
+# Guards the lazy-load above, so concurrent first callers load the model
+# once instead of each loading their own copy.
 _local_embed_lock = threading.Lock()
 _local_rerank_lock = threading.Lock()
 
@@ -46,10 +59,9 @@ def _get_local_embed_model():
     if _local_embed_model is None:
         with _local_embed_lock:
             if _local_embed_model is None:  # re-check: lost the race, not the load
-                from sentence_transformers import SentenceTransformer
-                print(f"[LOCAL] Loading embedding model {LOCAL_EMBED_MODEL_NAME} "
-                      f"(first search only — cached in memory after this)...")
-                _local_embed_model = SentenceTransformer(LOCAL_EMBED_MODEL_NAME)
+                from fastembed import TextEmbedding
+                print(f"[LOCAL] Loading embedding model {LOCAL_EMBED_MODEL_NAME}...")
+                _local_embed_model = TextEmbedding(LOCAL_EMBED_MODEL_NAME, **_ONNX_OPTS)
     return _local_embed_model
 
 
@@ -58,11 +70,16 @@ def _get_local_rerank_model():
     if _local_rerank_model is None:
         with _local_rerank_lock:
             if _local_rerank_model is None:  # re-check: lost the race, not the load
-                from sentence_transformers import CrossEncoder
-                print(f"[LOCAL] Loading rerank model {LOCAL_RERANK_MODEL_NAME} "
-                      f"(first search only — cached in memory after this)...")
-                _local_rerank_model = CrossEncoder(LOCAL_RERANK_MODEL_NAME)
+                from fastembed.rerank.cross_encoder import TextCrossEncoder
+                print(f"[LOCAL] Loading rerank model {LOCAL_RERANK_MODEL_NAME}...")
+                _local_rerank_model = TextCrossEncoder(LOCAL_RERANK_MODEL_NAME, **_ONNX_OPTS)
     return _local_rerank_model
+
+
+def warm_up_models():
+    """Loads both models now rather than on the first question."""
+    _get_local_embed_model()
+    _get_local_rerank_model()
 
 
 def embed_texts(texts, input_type="search_document"):
@@ -77,11 +94,12 @@ def embed_texts(texts, input_type="search_document"):
     if isinstance(texts, str):
         texts = [texts]
     if not texts:
-        return np.zeros((0, 768), dtype="float32")
+        return np.zeros((0, EMBED_DIM), dtype="float32")
     model = _get_local_embed_model()
     if input_type == "search_query":
         texts = [f"Represent this sentence for searching relevant passages: {t}" for t in texts]
-    vecs = model.encode(texts, batch_size=32, show_progress_bar=False, convert_to_numpy=True)
+    # Small batches bound peak memory on a 512MB host.
+    vecs = list(model.embed(texts, batch_size=16))
     arr = np.array(vecs, dtype="float32")
     norms = np.linalg.norm(arr, axis=1, keepdims=True)
     norms[norms == 0] = 1e-9
@@ -102,8 +120,7 @@ def rerank_documents(query, documents):
     if n == 0:
         return np.zeros(0, dtype="float32")
     model = _get_local_rerank_model()
-    pairs = [[query, doc] for doc in documents]
-    raw_scores = model.predict(pairs, show_progress_bar=False)
+    raw_scores = list(model.rerank(query, list(documents), batch_size=16))
     scores = 1.0 / (1.0 + np.exp(-np.array(raw_scores, dtype="float32")))
     return scores
 
