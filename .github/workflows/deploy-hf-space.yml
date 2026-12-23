@@ -1,0 +1,39 @@
+# Deploys the app to a Hugging Face Space on every push to main.
+#
+# One-time setup (see README "Deploy your own live demo"):
+#   - repo secret   HF_TOKEN  = a Hugging Face access token with write access
+#   - repo variable HF_SPACE  = <hf-username>/<space-name>
+# Until HF_SPACE is set, this workflow skips itself.
+name: Deploy to Hugging Face Space
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    if: ${{ vars.HF_SPACE != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Push a snapshot to the Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE: ${{ vars.HF_SPACE }}
+        run: |
+          # Spaces read their config from YAML front matter in README.md. It
+          # is added only for the Space, so the GitHub README stays clean.
+          cat deploy/hf-space-header.yml README.md > README.space.md
+          mv README.space.md README.md
+          git config user.name  "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          # Hugging Face rejects plain binary files (they need Git LFS/Xet);
+          # the README screenshot is only for GitHub, so leave it out.
+          rm -rf docs
+          # Single-commit snapshot: the Space doesn't need the git history.
+          git checkout --orphan space-deploy
+          git add -A
+          git commit -qm "Deploy ${GITHUB_SHA::7}"
+          git push --force "https://hf:${HF_TOKEN}@huggingface.co/spaces/${HF_SPACE}" space-deploy:main

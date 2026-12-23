@@ -1,0 +1,12 @@
+# CPU-only variant of the local fallback model.
+#
+# Some machines (seen on an NVIDIA Quadro P2000) crash Ollama's GPU/Vulkan
+# backend while loading a model ("ggml_vulkan: device lost"), which makes every
+# request to the local model fail with HTTP 500. num_gpu 0 forces CPU, which is
+# slower but reliable. Reuses the already-downloaded qwen2.5 weights (no extra
+# disk space, no extra download).
+#
+# Create it once with:   ollama create qwen2.5-cpu -f backend/ollama_cpu.Modelfile
+# Then set in backend/.env:   LOCAL_LLM_MODEL=qwen2.5-cpu
+FROM qwen2.5:latest
+PARAMETER num_gpu 0

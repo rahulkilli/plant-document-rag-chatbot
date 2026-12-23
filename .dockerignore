@@ -1,0 +1,13 @@
+**/node_modules
+**/__pycache__
+**/*.pyc
+venv/
+.git/
+.github/
+frontend/dist/
+backend/.env
+backend/*.db
+backend/*.pkl
+backend/*.pid
+backend/sample/sample_manual.pdf
+*.log

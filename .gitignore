@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Secrets: real API keys live here. Never commit.
+.env
+backend/.env
+
+# Runtime data (chat logs, indexed-document cache, PID file)
+*.db
+*.pkl
+*.log
+*.pid
+
+# Generated at runtime from backend/sample/make_sample_pdf.py
+backend/sample/sample_manual.pdf
+
+# Frontend build artifacts
+frontend/node_modules/
+frontend/dist/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

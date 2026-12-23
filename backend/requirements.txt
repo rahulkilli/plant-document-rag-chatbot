@@ -1,0 +1,25 @@
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+
+numpy>=1.26
+Pillow>=10,<12
+
+PyMuPDF>=1.24
+pdfplumber>=0.11
+
+rank-bm25>=0.2
+requests>=2.31
+python-dotenv>=1.0
+# Only used when ENABLE_PAID_PROVIDERS=true; imported unconditionally.
+anthropic>=0.40
+
+# Local embedding + reranking for document search. Runs on this machine: no
+# API key, no rate limit. The first run downloads the two models (~500MB
+# combined) from Hugging Face; they're cached locally after that.
+sentence-transformers>=6.0
+
+# OCR: recovers text/numbers baked into image-based tables/charts. Requires
+# the Tesseract-OCR engine itself to be installed separately (not via pip):
+# https://github.com/UB-Mannheim/tesseract/wiki
+pytesseract>=0.3
